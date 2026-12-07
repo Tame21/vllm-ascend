@@ -34,9 +34,13 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.lora.fused_moe import (
-    has_lora,
+    all2all_lora_indices,
+    has_collective_moe_lora,
     postprocess_lora_indices,
     preprocess_lora_indices,
+    should_disable_all2all_quant_for_lora,
+    should_exchange_all2all_lora_indices,
+    should_use_unfused_quant_moe_for_lora,
 )
 from vllm_ascend.lora.quant_moe import validate_quant_moe_lora_activation_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
@@ -352,7 +356,10 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         # is quantized again inside the MLP path.
         with_quant = token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP
         with_quant = with_quant and not unquantized_mxfp4_dispatch
-        if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
+        if token_dispatch_input.quant.is_quant and (
+            has_collective_moe_lora(self.lora_context)
+            or should_use_unfused_quant_moe_for_lora(self.lora_context, quant_type)
+        ):
             validate_quant_moe_lora_activation_input(
                 quant_type=quant_type,
                 hidden_states=token_dispatch_input.hidden_states,
@@ -477,15 +484,28 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
     ):
         use_mxfp_quant = token_dispatch_input.quant.is_mxfp
         with_quant = token_dispatch_input.quant.dispatch_with_quant
-        if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
+        quant_type = token_dispatch_input.quant.quant_type
+        # This decision selects how many AlltoAll exchanges the dispatch issues
+        # (the quantized path sends the token scale in a second exchange), so
+        # every EP rank in the group must take the same branch. Relying on
+        # EP-uniform ``ep_lora_slots`` and ``active_lora_slots`` (under DP=1)
+        # keeps quantized dispatch active when no EP rank has an MoE adapter
+        # loaded; when ``should_use_unfused_quant_moe_for_lora`` applies (for
+        # example, a full or partial-expert adapter is loaded on W4A8/W8A8),
+        # dispatch also stays floating-point so base and adapter batches agree
+        # on the BF16 boundary across dispatch, empty EP ranks, MLP, and combine.
+        if token_dispatch_input.quant.is_quant and (
+            has_collective_moe_lora(self.lora_context)
+            or should_disable_all2all_quant_for_lora(self.lora_context, quant_type=quant_type)
+        ):
             validate_quant_moe_lora_activation_input(
-                quant_type=token_dispatch_input.quant.quant_type,
+                quant_type=quant_type,
                 hidden_states=token_dispatch_input.hidden_states,
                 dynamic_scale=token_dispatch_input.routing.pertoken_scale,
             )
-            # LoRA A requires the original BF16/FP16 activations. The W8A8
-            # LoRA backend performs dynamic quantization immediately before
-            # each local expert GMM, after the AlltoAll exchange.
+            # LoRA A requires the original BF16/FP16 activations. The quantized
+            # LoRA/unfused path performs dynamic quantization inside the MLP
+            # boundary, after the AlltoAll exchange.
             with_quant = False
         dst_type = token_dispatch_input.quant.get_dst_type
         hidden_states = token_dispatch_input.hidden_states
@@ -501,7 +521,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             global_input_tokens_local_experts_indices,
             hidden_shape,
             hidden_shape_before_permute,
-        ) = self._dispatch_preprocess(hidden_states, topk_ids)
+        ) = self._dispatch_preprocess(hidden_states, topk_ids, quant_type=quant_type)
 
         dynamic_scale_after_all2all = None
         if with_quant:
@@ -514,17 +534,14 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             permute2_ep_all_to_all_handle.wait()
             dynamic_scale.untyped_storage().resize_(0)
 
-        # Concat the per-row LoRA slot onto the hidden-states all-to-all as
-        # one extra bf16 column instead of exchanging them in a separate blocking
-        # all_to_all per MoE layer. The column rides through the same
-        # splits/collective and is stripped right after the exchange, so the
-        # downstream postprocess sees identical inputs.
-        lora_extra = None
-        if self.lora_context is not None:
-            permuted = getattr(self.lora_context, "permuted_lora_indices", None)
-            if permuted is not None:
-                lora_extra = permuted.to(permutated_local_input_tokens.dtype).reshape(-1, 1)
-                permutated_local_input_tokens = torch.cat([permutated_local_input_tokens, lora_extra], dim=1)
+        # All EP ranks use the same transport, including peers with no local expert
+        # weights. BF16 represents all slot IDs exactly through 256 (plus -1).
+        exchange_slots = should_exchange_all2all_lora_indices(self.lora_context, quant_type=quant_type)
+        pack_slots = exchange_slots and self.lora_context.max_loras <= 257
+        if pack_slots:
+            slots = self.lora_context.permuted_lora_indices
+            slot_column = slots.to(permutated_local_input_tokens.dtype).reshape(-1, 1)
+            permutated_local_input_tokens = torch.cat((permutated_local_input_tokens, slot_column), dim=1)
 
         _, global_input_tokens, permute1_ep_all_to_all_handle = async_all_to_all(
             permutated_local_input_tokens, output_splits, input_splits, self.ep_group
@@ -532,11 +549,13 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         permute1_ep_all_to_all_handle.wait()
         permutated_local_input_tokens.untyped_storage().resize_(0)
 
-        if lora_extra is not None:
-            # Recover the exchanged LoRA slots in global-row order; values
-            # round-trip exactly through bf16 (small ints incl. -1).
-            self.lora_context.exchanged_lora_indices = global_input_tokens[:, -1:].to(torch.long).reshape(-1)
+        if pack_slots:
+            self.lora_context.exchanged_lora_indices = global_input_tokens[:, -1].to(torch.long)
             global_input_tokens = global_input_tokens[:, :-1]
+        elif exchange_slots:
+            all2all_lora_indices(
+                self.lora_context, output_splits=output_splits, input_splits=input_splits, ep_group=self.ep_group
+            )
 
         # Postprocess
         global_input_tokens, dynamic_scale_final, reversed_global_input_permutation_mapping = (
@@ -546,6 +565,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
                 global_input_tokens_local_experts_indices,
                 with_quant,
                 dst_type,
+                quant_type=quant_type,
             )
         )
 
@@ -586,7 +606,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
 
         return output
 
-    def _dispatch_preprocess(self, hidden_states, topk_ids):
+    def _dispatch_preprocess(self, hidden_states, topk_ids, quant_type=None):
         hidden_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
         (
@@ -604,7 +624,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             num_out_tokens=num_out_tokens,
         )
 
-        if self.lora_context is not None:
+        if should_exchange_all2all_lora_indices(self.lora_context, quant_type=quant_type):
             preprocess_lora_indices(
                 self.lora_context,
                 topk_ids=topk_ids,
@@ -674,6 +694,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         global_input_tokens_local_experts_indices,
         with_quant,
         dst_type,
+        quant_type=None,
     ):
         # Early return if no local experts or no tokens
         if self.num_local_experts <= 1:
@@ -699,7 +720,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             global_input_tokens, reversed_global_input_permutation_mapping = torch_npu.npu_moe_token_permute(
                 global_input_tokens, global_input_tokens_local_experts_indices
             )
-        if self.lora_context is not None:
+        if should_exchange_all2all_lora_indices(self.lora_context, quant_type=quant_type):
             postprocess_lora_indices(
                 self.lora_context,
                 reversed_permutation_mapping=reversed_global_input_permutation_mapping,
@@ -720,6 +741,10 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         permutated_local_input_tokens: torch.Tensor,
         combine_metadata: MoEAllToAllCombineMetadata,
     ) -> torch.Tensor:
+        assert permutated_local_input_tokens.is_floating_point(), (
+            "TokenDispatcherWithAll2AllV._combine_postprocess requires floating-point "
+            f"activations, got {permutated_local_input_tokens.dtype}."
+        )
         # Unpermutation 1: AlltoAll output to output
         output = torch_npu.npu_moe_token_unpermute(
             permuted_tokens=permutated_local_input_tokens,

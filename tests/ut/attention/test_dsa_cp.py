@@ -64,6 +64,8 @@ def test_o_projection_keeps_weight_lifetime_in_caller(monkeypatch, fail_at):
     impl = SimpleNamespace(
         tp_size=2,
         enable_dsa_cp_full_o_proj=True,
+        wo_a=None,
+        wo_b=None,
         _get_layer_metadata=lambda *args: SimpleNamespace(compressor_cache=metadata),
         _forward=lambda *args: tensor,
         _restore_tp_head_layout=lambda *args, **kwargs: tensor,
@@ -98,7 +100,8 @@ def test_o_projection_common_computation_uses_active_weight_layout(monkeypatch, 
     value = torch.arange(4 * groups * 3, dtype=torch.float32).reshape(4, groups * 3)
     weight = torch.arange(groups * 3 * 2, dtype=torch.float32).reshape(groups, 3, 2)
     wo_b = torch.arange(groups * 2 * 5, dtype=torch.float32).reshape(groups * 2, 5)
-    impl = SimpleNamespace(
+    impl = AscendDSACPImpl.__new__(AscendDSACPImpl)
+    vars(impl).update(
         n_group=2,
         n_local_groups=1,
         support_fp8_attention=fp8_attention,

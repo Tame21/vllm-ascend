@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch_npu
+from vllm.lora.layers.base import BaseLayerWithLoRA
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
@@ -20,13 +21,15 @@ def test_dsa_v41_custom_op_forwards_its_output_buffer(monkeypatch):
     hidden = torch.zeros(1, 8)
     output = torch.empty_like(hidden)
     impl = Mock()
-    attn = SimpleNamespace(v41_impl=impl)
+    projector = Mock()
+    attn = SimpleNamespace(v41_impl=impl, dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=projector)))
     monkeypatch.setattr(
         dsa_v41,
         "get_forward_context",
         lambda: SimpleNamespace(no_compile_layers={"layer": attn}),
     )
     dsa_v41.dsa_v41_forward(hidden, output, "layer")
+    projector.sync_projection_layers.assert_called_once_with(attn)
     impl.forward.assert_called_once_with(attn, None, hidden, output)
 
 
@@ -259,3 +262,109 @@ def test_preprocess_equivalence_and_stream_dependencies(
     store = trace.index(("main" if cache_on_main else "aux", "cache", "scatter"))
     assert (join < store) == cache_on_main
     assert join < trace.index(("main", "rope", "apply"))
+
+
+class _LoRAWrapper(BaseLayerWithLoRA):
+    """Minimal real ``BaseLayerWithLoRA`` adding a deterministic adapter delta."""
+
+    def __init__(self, base: torch.nn.Module, delta: float):
+        torch.nn.Module.__init__(self)
+        self.base_layer = base
+        self.delta = delta
+        self.calls = 0
+
+    @property
+    def weight(self):
+        return self.base_layer.weight
+
+    @property
+    def weight_scale(self):
+        return self.base_layer.weight_scale
+
+    @property
+    def bias(self):
+        return getattr(self.base_layer, "bias", None)
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        return self.base_layer(value) + self.delta
+
+
+@pytest.mark.parametrize("target", ["wq_a", "wq_b", "wkv", "indexer.wq_b", "indexer.weights_proj"])
+def test_lora_wrapped_projection_disables_overlap(target):
+    """The overlapped prolog reads base weights, so adapters must take the plain path."""
+    impl_class = dsa_v41.AscendDSAV41Impl
+    impl = impl_class.__new__(impl_class)
+    impl.multistream_dsv4_dsa_overlap = True
+
+    plain = SimpleNamespace(
+        wq_a=torch.nn.Identity(),
+        wq_b=torch.nn.Identity(),
+        wkv=torch.nn.Identity(),
+        indexer=SimpleNamespace(wq_b=torch.nn.Identity(), weights_proj=torch.nn.Identity()),
+    )
+    assert impl._overlap_enabled(plain) is True
+
+    wrapped = SimpleNamespace(
+        wq_a=torch.nn.Identity(),
+        wq_b=torch.nn.Identity(),
+        wkv=torch.nn.Identity(),
+        indexer=SimpleNamespace(wq_b=torch.nn.Identity(), weights_proj=torch.nn.Identity()),
+    )
+    lora_layer = _LoRAWrapper(torch.nn.Identity(), 1.0)
+    if target.startswith("indexer."):
+        setattr(wrapped.indexer, target.removeprefix("indexer."), lora_layer)
+    else:
+        setattr(wrapped, target, lora_layer)
+    assert impl._overlap_enabled(wrapped) is False
+
+    # Multi-stream overlap is also off by configuration alone.
+    impl.multistream_dsv4_dsa_overlap = False
+    assert impl._overlap_enabled(plain) is False
+
+
+@pytest.mark.parametrize("target", ["wq_b", "indexer.wq_b", "indexer.weights_proj"])
+def test_preprocess_calls_live_lora_projections(monkeypatch, target):
+    from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
+
+    impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+    impl.role = SimpleNamespace(has_long_context=True, is_index_source=True, is_kv_source=False)
+    impl.multistream_dsv4_dsa_overlap = True
+    indexer = DeepseekV41Indexer.__new__(DeepseekV41Indexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.wq_b = torch.nn.Identity()
+    indexer.weights_proj = torch.nn.Identity()
+    indexer.n_heads, indexer.width, indexer.weights_scale = 1, 4, 1.0
+    attn = SimpleNamespace(
+        wq_a=torch.nn.Identity(),
+        wq_b=torch.nn.Identity(),
+        q_norm=torch.nn.Identity(),
+        head_dim=4,
+        rotary_emb=SimpleNamespace(layername="layer"),
+        indexer=indexer,
+    )
+    owner, attr = (indexer, target.split(".")[1]) if "." in target else (attn, target)
+    wrapped = _LoRAWrapper(getattr(owner, attr), 2.0)
+    setattr(owner, attr, wrapped)
+    monkeypatch.setattr(impl, "multistream_preprocess", Mock(side_effect=AssertionError("bypassed LoRA")))
+    monkeypatch.setattr(impl, "_apply_rotary", lambda *_: None)
+    monkeypatch.setattr(impl, "_project_kv", lambda *_: torch.empty(0))
+    monkeypatch.setattr(impl, "_write_swa_cache", lambda *_: None)
+    monkeypatch.setattr(indexer, "apply_query_rope", lambda *_: None)
+    if owner is attn:
+        # Keep the unwrapped indexer on its regular two-stream path.
+        monkeypatch.setattr(dsa_v41, "dsv4_dsa_overlap_stream", Mock())
+    else:
+        monkeypatch.setattr(dsa_v41, "dsv4_dsa_overlap_stream", Mock(side_effect=AssertionError("unexpected overlap")))
+    hidden = torch.ones(2, 4)
+    metadata = SimpleNamespace(
+        rope=lambda *_: (None, None),
+        swa=SimpleNamespace(num_actual_tokens=2),
+        indexer=SimpleNamespace(cache=SimpleNamespace(max_cache_seq_len=0)),
+    )
+    q, qr, prepared = impl._preprocess(attn, hidden, hidden, metadata, metadata)
+    assert wrapped.calls == 1
+    torch.testing.assert_close(qr, hidden)
+    torch.testing.assert_close(q.flatten(1), hidden + 2 * (target == "wq_b"))
+    torch.testing.assert_close(prepared.query.flatten(1), hidden + 2 * (target == "indexer.wq_b"))
+    torch.testing.assert_close(prepared.weights, hidden + 2 * (target == "indexer.weights_proj"))

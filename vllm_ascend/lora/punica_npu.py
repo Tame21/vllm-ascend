@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from contextlib import contextmanager
 
 import torch
 from vllm.distributed import (
@@ -33,13 +34,42 @@ def build_combined_lora_idx(
     w13 and w2 applies of one MoE layer can share a single build.
     """
     expert_idx = expert_ids.view(-1).to(torch.long)
-    lora_idx_safe = token_lora_mapping.clamp(min=0)
-    enabled = (token_lora_mapping >= 0) & adapter_enabled[lora_idx_safe].bool()
+    mapping = token_lora_mapping.to(torch.long)
+    num_slots = adapter_enabled.numel()
+    if num_slots == 0:
+        return torch.full_like(mapping, -1)
+    lora_idx_safe = mapping.clamp(0, num_slots - 1)
+    enabled = (
+        (mapping >= 0)
+        & (mapping < num_slots)
+        & (expert_idx >= 0)
+        & (expert_idx < num_experts)
+        & adapter_enabled[lora_idx_safe].bool()
+    )
     return torch.where(
         enabled,
         lora_idx_safe * num_experts + expert_idx,
         torch.full_like(token_lora_mapping, -1),
     ).contiguous()
+
+
+@contextmanager
+def _expand_target(
+    y: torch.Tensor, dtype: torch.dtype, offset: int, width: int, add_inputs: bool, *, supports_overwrite: bool = False
+):
+    """Ascend expand reads B using the output dtype. Preserve base precision when they differ."""
+    if y.dtype == dtype:
+        if not add_inputs and not supports_overwrite:
+            y[:, offset : offset + width].zero_()
+        yield y, offset, add_inputs
+    else:
+        delta = torch.zeros((y.size(0), width), dtype=dtype, device=y.device)
+        yield delta, 0, True
+        target = y[:, offset : offset + width]
+        if add_inputs:
+            target.add_(delta.to(y.dtype))
+        else:
+            target.copy_(delta.to(y.dtype))
 
 
 class PunicaWrapperNPU(PunicaWrapperBase):
@@ -58,9 +88,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
-        if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
-            self.lora_config is not None and self.lora_config.max_lora_rank >= 128
-        ):
+        self._use_native_moe_ops = get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) and (
+            self.lora_config is None or self.lora_config.max_lora_rank < 128
+        )
+        if not self._use_native_moe_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -92,6 +123,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             and not self.lora_config.fully_sharded_loras
         )
         self._single_lora_mask = None
+        self.active_lora_slots: set[int] | None = None
         self._wrapper_id = next(_LORA_WRAPPER_IDS)
         _LORA_WRAPPERS[self._wrapper_id] = self
         if self._single_lora_slot:
@@ -183,9 +215,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if gmm_enabled:
             # TODO: two metadata calls issue
             self._update_prefill_metadata(self.token_lora_indices)
-            self.no_lora = bool(self.no_lora)
-        else:
-            self.no_lora = not any(mapping.index_mapping)
+
+        request_ids = {lora_id for lora_id in mapping.index_mapping if lora_id > 0}
+        self.no_lora = not request_ids
+        self.active_lora_slots = {slot for slot, lora_id in enumerate(lora_index_to_id) if lora_id in request_ids}
 
         self._use_gmm_shrink_cpu.fill_(gmm_enabled)
         self._use_gmm_expand_cpu.fill_(gmm_enabled)
@@ -219,6 +252,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         """
 
         x = x.view(-1, x.shape[-1])
+        x = x.to(lora_a_stacked[0].dtype)
         y_views = [y[i].view(-1, y[i].shape[-1]) for i in range(len(lora_a_stacked))]
         _, seq_len, lora_indices, _, _, _ = self.prefill_metadata
         torch.ops._C_ascend.add_lora_shrink(
@@ -260,23 +294,26 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             offset_start (int): The starting position of y, defaults to 0
             add_inputs (bool):  Defaults to True.
         """
-        y_org = y
         y = y.view(-1, y.shape[-1])
         _, seq_len, lora_indices, _, _, _ = self.prefill_metadata
-        torch.ops._C_ascend.add_lora_expand(
-            y,
-            [x[i] for i in range(len(lora_b_stacked))],
-            list(lora_b_stacked),
-            lora_indices,
-            seq_len,
-            self.token_lora_indices,
-            list(output_slices),
-            offset_start,
-            add_inputs,
-            self._use_gmm_expand_cpu,
-            self._no_lora_cpu,
-        )
-        y = y.view_as(y_org)
+        with _expand_target(y, lora_b_stacked[0].dtype, offset_start, sum(output_slices), add_inputs) as (
+            out,
+            off,
+            add,
+        ):
+            torch.ops._C_ascend.add_lora_expand(
+                out,
+                [x[i].float() for i in range(len(lora_b_stacked))],
+                list(lora_b_stacked),
+                lora_indices,
+                seq_len,
+                self.token_lora_indices,
+                list(output_slices),
+                off,
+                add,
+                self._use_gmm_expand_cpu,
+                self._no_lora_cpu,
+            )
 
     def add_lora_embedding(
         self, y: torch.Tensor, x: torch.Tensor, lora_b_stacked: torch.Tensor, add_inputs: bool = True, **kwargs
@@ -295,11 +332,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         """
         if self.no_lora:
             return
+        y = y.view(-1, y.shape[-1])
         x = x.to(torch.float32)
-        if self._prefill_meta_ready:
-            self.sgmv_expand(x, lora_b_stacked, y, *self.prefill_metadata, add_inputs)
-        else:
-            self.bgmv_expand(x, lora_b_stacked, y, self.token_lora_indices, add_inputs)
+        with _expand_target(y, lora_b_stacked.dtype, 0, y.size(1), add_inputs) as (out, _, add):
+            if self._prefill_meta_ready:
+                self.sgmv_expand(x, lora_b_stacked, out, *self.prefill_metadata, add)
+            else:
+                self.bgmv_expand(x, lora_b_stacked, out, self.token_lora_indices, add)
 
     def add_lora(
         self,
@@ -321,24 +360,27 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         target slice first (the fused kernel always accumulates).
         """
         y2d = y.view(-1, y.shape[-1])
-        x2d = x.view(-1, x.shape[-1])
+        x2d = x.view(-1, x.shape[-1]).to(lora_a_stacked[0].dtype)
         _, seq_len, lora_indices, _, _, _ = self.prefill_metadata
-        torch.ops._C_ascend.add_lora(
-            y2d,
-            x2d,
-            list(lora_a_stacked),
-            list(lora_b_stacked),
-            lora_indices,
-            seq_len,
-            self.token_lora_indices,
-            list(output_slices),
-            offset_start,
-            scale,
-            add_inputs,
-            self._use_gmm_shrink_cpu,
-            self._no_lora_cpu,
-            self._use_add_lora_cpu,
-        )
+        with _expand_target(
+            y2d, lora_b_stacked[0].dtype, offset_start, sum(output_slices), add_inputs, supports_overwrite=True
+        ) as (out, off, add):
+            torch.ops._C_ascend.add_lora(
+                out,
+                x2d,
+                list(lora_a_stacked),
+                list(lora_b_stacked),
+                lora_indices,
+                seq_len,
+                self.token_lora_indices,
+                list(output_slices),
+                off,
+                scale,
+                add,
+                self._use_gmm_shrink_cpu,
+                self._no_lora_cpu,
+                self._use_add_lora_cpu,
+            )
 
     def add_lora_linear(
         self,
@@ -414,7 +456,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 torch.zeros((x.size(0), r), dtype=torch.float32, device=x.device) for _ in range(len(output_slices))
             )
         self.add_shrink(buffer, x, lora_a_stacked, scale, **kwargs)
-        self.add_expand(y, buffer, lora_b_stacked, output_slices, add_inputs=True, **kwargs)
+        self.add_expand(y, buffer, lora_b_stacked, output_slices, add_inputs=add_inputs, **kwargs)
 
     def _lora_linear_kernel(
         self,
@@ -478,7 +520,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             a_mat = packed_lora_a[0, 0]
             b_mat = packed_lora_b[0, 0]
 
-        shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
+        x_in = x if x.dtype == a_mat.dtype else x.to(a_mat.dtype)
+        shrink = torch.matmul(x_in, a_mat.transpose(0, 1)).mul_(adapter_mask)
         if scale != 1.0:
             shrink.mul_(scale)
         delta = torch.matmul(shrink, b_mat)
@@ -570,6 +613,19 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         del sorted_token_ids, num_tokens_post_padded, max_lora_rank
         del shrink_config, expand_config
         assert top_k_num == 1, "Ascend MoE LoRA v1 expects pre-expanded rows (top_k_num=1)."
+        if not lora_a_stacked or not lora_b_stacked or adapter_enabled.numel() == 0:
+            return
+        factors = tuple(zip(lora_a_stacked, lora_b_stacked, strict=True))
+        num_experts = max(max(a.shape[1], b.shape[1]) for a, b in factors)
+        for a, b in factors:
+            if a.shape[1] not in (1, num_experts) or b.shape[1] not in (1, num_experts):
+                raise ValueError(f"Inconsistent MoE LoRA expert dimensions {a.shape[1]}, {b.shape[1]}, {num_experts}")
+        shared_factors = any(a.shape[1] != num_experts or b.shape[1] != num_experts for a, b in factors)
+        # The fused and grouped ops use one expert index and one dtype for both factors.
+        native_ops = getattr(self, "_use_native_moe_ops", True)
+        native_layout = (
+            native_ops and not shared_factors and all(x.dtype == a.dtype == b.dtype == y.dtype for a, b in factors)
+        )
         if token_lora_mapping is None and combined_idx is None:
             # Only needed for the index build; the prebuilt-combined path
             # does not touch it (and bare test wrappers may not carry it).
@@ -586,12 +642,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             combined_idx = build_combined_lora_idx(
                 token_lora_mapping,
                 expert_ids,
-                adapter_enabled,
-                lora_a_stacked[0].shape[1],
+                adapter_enabled[: lora_a_stacked[0].shape[0]],
+                num_experts,
             )
 
         if (
-            not fully_sharded
+            native_layout
+            and not fully_sharded
             and ENABLE_ADD_LORA_KERNEL
             and not self._use_moe_gmm_cpu.item()
             and not (mul_routed_weight and topk_weights is not None)
@@ -629,7 +686,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 "routed-weight fold)"
             )
 
-        if group_list is not None and not mul_routed_weight:
+        if native_layout and group_list is not None and not mul_routed_weight:
             n_slices = len(lora_a_stacked)
             max_loras = lora_a_stacked[0].shape[0]
             local_rank = lora_a_stacked[0].shape[-2]
@@ -719,7 +776,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             covers_y = offset == 0 and sum(output_slices) == y2d.shape[1]
             if covers_y and bool(gmm_flag.item()):
                 return torch.ops._C_ascend.add_lora_expand_delta(
-                    y2d, buffers, list(lora_b_stacked), group_list, group_list_type,
+                    y2d,
+                    buffers,
+                    list(lora_b_stacked),
+                    group_list,
+                    group_list_type,
                 )
             torch.ops._C_ascend.add_lora_expand(
                 y2d,
@@ -741,12 +802,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if phase != "full":
             raise ValueError('phase="shrink"/"expand" is only supported on the two-op (group_list) branch')
         cur_offset = offset
-        for slice_idx in range(len(lora_a_stacked)):
-            # lora_a_stacked[s]/lora_b_stacked[s]: [max_loras, num_experts, rank, *].
-            # Flattening the leading two dims turns "gather by (lora, expert)"
-            # into "the plain per-row gather" to reuse bgmv_shrink/bgmv_expand.
-            a = lora_a_stacked[slice_idx]
-            b = lora_b_stacked[slice_idx]
+        # Inactive rows have index -1; floor division preserves this sentinel.
+        shared_idx = combined_idx // num_experts if shared_factors else combined_idx
+        for a, b in factors:
+            shrink_idx = shared_idx if a.shape[1] == 1 else combined_idx
+            expand_idx = shared_idx if b.shape[1] == 1 else combined_idx
             local_rank = a.shape[-2]
             full_rank = b.shape[-1]
             out_size = b.shape[-2]
@@ -760,7 +820,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 device=x2d.device,
             )
 
-            self.bgmv_shrink(x2d, a_flat, shrink_out, combined_idx, 1.0)
+            self.bgmv_shrink(x2d.to(a.dtype), a_flat, shrink_out, shrink_idx, 1.0)
+            # The v0.30 torch BGMV backend indexes -1 as the last adapter.
+            # Mask before the collective and expand to keep base rows unchanged.
+            if not native_ops:
+                shrink_out.masked_fill_(shrink_idx.unsqueeze(1) < 0, 0)
 
             if fully_sharded:
                 if local_rank == full_rank:
@@ -780,7 +844,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             if mul_routed_weight and topk_weights is not None:
                 delta = shrink_out * topk_weights.view(-1, 1)
 
-            self.bgmv_expand_slice(delta, b_flat, y2d, combined_idx, cur_offset, out_size, add_inputs=True)
+            with _expand_target(y2d, b.dtype, cur_offset, out_size, True) as (out, off, add):
+                self.bgmv_expand_slice(delta.float(), b_flat, out, expand_idx, off, out_size, add_inputs=add)
             cur_offset += out_size
 
     def add_lora_logits(
@@ -827,19 +892,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             y = y.view_as(y_org)
             return
 
-        self.bgmv_shrink(x, lora_a_stacked, buffer, indices, scale)
-        if y.dtype in (torch.half, torch.bfloat16):
-            self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
-        else:
-            # Ascend bgmv_expand only writes half/bf16 outputs. Compute
-            # the LoRA delta into a workspace of the weight dtype (matching
-            # the kernel's output dtype) and merge it back, so fp32
-            # classification outputs (classifier LoRA, #53555) work on
-            # vLLM main without quantizing the base logits.
-            op_dtype = lora_b_stacked.dtype
-            delta = torch.zeros(y.shape, dtype=op_dtype, device=y.device)
-            self.bgmv_expand(buffer, lora_b_stacked, delta, indices, add_inputs=True)
-            y.add_(delta.to(y.dtype))
+        self.bgmv_shrink(x.to(lora_a_stacked.dtype), lora_a_stacked, buffer, indices, scale)
+        with _expand_target(y, lora_b_stacked.dtype, 0, y.size(1), True) as (out, _, add):
+            self.bgmv_expand(buffer.float(), lora_b_stacked, out, indices, add_inputs=add)
 
         y = y.view_as(y_org)
 

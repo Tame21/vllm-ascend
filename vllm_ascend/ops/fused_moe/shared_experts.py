@@ -24,6 +24,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_reduce_scatter
 from vllm.logger import logger
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.activation import SituAndMul
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
 
@@ -121,6 +122,7 @@ class AscendSharedExperts:
         self.situ_activation = layer.act_fn if isinstance(layer.act_fn, SituAndMul) else None
         self.quant_type = quant_type
         self.lora_context = None
+        self._force_lora_linear_path = False
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
         self.weights_replicated = ascend_config.enable_shared_expert_dp
@@ -140,8 +142,23 @@ class AscendSharedExperts:
 
             quant_method.process_weights_after_loading = wrapped_process_weights  # type: ignore
 
+    def _refresh_force_lora_linear_path(self) -> None:
+        """Keep both base and adapter requests on linear wrappers when wrapped.
+
+        When LoRA is enabled and shared-expert linears are wrapped, keep both
+        base and adapter requests on ``LINEAR_WRAPPER`` so zero-delta adapters
+        and base requests share identical BF16 activation/dequant numerics across
+        prefill and ACL-graph decode.
+        """
+        layer = getattr(self, "layer", None)
+        self._force_lora_linear_path = layer is not None and any(
+            isinstance(getattr(layer, attr, None), BaseLayerWithLoRA)
+            for attr in ("gate_up_proj", "down_proj", "expert_gate")
+        )
+
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
+        self._refresh_force_lora_linear_path()
 
     def validate_consistency(self):
         """Validate that split shared expert computation matches integrated computation."""
@@ -407,6 +424,7 @@ class AscendSharedExperts:
         if not self.multistream_overlap:
             return None
 
+        self._refresh_force_lora_linear_path()
         mode = self.parallel_mode()
         milestones = RoutedMoEMilestones(shared_input_ready=shared_input_ready)
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
@@ -440,7 +458,11 @@ class AscendSharedExperts:
         hidden_states: torch.Tensor,
     ) -> LinearInput:
         """Run scheme-owned Vector/AIV preparation before a stage barrier."""
-        if not self.multistream_overlap or has_lora(self.lora_context):
+        if (
+            not self.multistream_overlap
+            or has_lora(self.lora_context)
+            or getattr(self, "_force_lora_linear_path", False)
+        ):
             return hidden_states
 
         linear_method = getattr(layer, "quant_method", None)
@@ -646,6 +668,7 @@ class AscendSharedExperts:
         """
         has_quantized_shared_without_lora = (
             not has_lora(self.lora_context)
+            and not getattr(self, "_force_lora_linear_path", False)
             and hasattr(self.layer.gate_up_proj, "weight_scale")
             and hasattr(self.layer.down_proj, "weight_scale")
         )
@@ -674,6 +697,7 @@ class AscendSharedExperts:
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
     ) -> torch.Tensor:
+        self._refresh_force_lora_linear_path()
         mode = self.parallel_mode()
         if submitted_gate_up is None:
             with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):

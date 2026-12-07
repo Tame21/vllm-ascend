@@ -52,7 +52,7 @@ public:
                                 __gm__ void *adapter_enabled, __gm__ void *inv, __gm__ void *out,
                                 uint32_t units, uint32_t unitsPerCore, uint32_t numPairs,
                                 uint32_t topK, uint32_t numValidTokens, int64_t firstExpertIdx,
-                                uint32_t numExperts)
+                                uint32_t numExperts, uint32_t numSlots)
     {
         units_ = units;
         unitsPerCore_ = unitsPerCore;
@@ -61,10 +61,11 @@ public:
         numValidTokens_ = numValidTokens;
         firstExpertIdx_ = firstExpertIdx;
         numExperts_ = numExperts;
+        numSlots_ = numSlots;
         destGm_.SetGlobalBuffer((__gm__ DEST_T *)dest);
         topkGm_.SetGlobalBuffer((__gm__ TOPK_T *)topk);
         loraGm_.SetGlobalBuffer((__gm__ int64_t *)lora_indices, numValidTokens);
-        adapterGm_.SetGlobalBuffer((__gm__ int32_t *)adapter_enabled);
+        adapterGm_.SetGlobalBuffer((__gm__ int32_t *)adapter_enabled, numSlots);
         invGm_.SetGlobalBuffer((__gm__ int64_t *)inv);
         outGm_.SetGlobalBuffer((__gm__ int64_t *)out);
         pipe_->InitBuffer(invBuf_, CLI_BLOCK * sizeof(int64_t));
@@ -95,7 +96,7 @@ public:
                 const uint32_t token = p / topK_;
                 const int64_t slot = token < numValidTokens_ ? loraGm_.GetValue(token) : -1;
                 const int64_t expert = t - firstExpertIdx_;
-                const bool enabled = d >= 0 && slot >= 0 && expert >= 0
+                const bool enabled = d >= 0 && slot >= 0 && slot < (int64_t)numSlots_ && expert >= 0
                                      && expert < (int64_t)numExperts_
                                      && adapterGm_.GetValue((uint32_t)slot) != 0;
                 out.SetValue(i, enabled ? slot * (int64_t)numExperts_ + expert : -1);
@@ -118,7 +119,7 @@ private:
     AscendC::GlobalTensor<int32_t> adapterGm_;
     AscendC::GlobalTensor<int64_t> invGm_;
     AscendC::GlobalTensor<int64_t> outGm_;
-    uint32_t units_, unitsPerCore_, numPairs_, topK_, numValidTokens_, numExperts_;
+    uint32_t units_, unitsPerCore_, numPairs_, topK_, numValidTokens_, numExperts_, numSlots_;
     int64_t firstExpertIdx_;
 };
 
@@ -129,12 +130,12 @@ private:
         __gm__ void* dest, __gm__ void* topk, __gm__ void* lora_indices,                            \
         __gm__ void* adapter_enabled, __gm__ void* inv, __gm__ void* out, uint32_t units,           \
         uint32_t unitsPerCore, uint32_t numPairs, uint32_t topK, uint32_t numValidTokens,           \
-        int64_t firstExpertIdx, uint32_t numExperts)                                                \
+        int64_t firstExpertIdx, uint32_t numExperts, uint32_t numSlots)                             \
     {                                                                                               \
         AscendC::TPipe pipe;                                                                        \
         CombinedLoraIdxFinalize<DEST_T, TOPK_T> op(&pipe);                                          \
         op.Init(dest, topk, lora_indices, adapter_enabled, inv, out, units, unitsPerCore, numPairs, \
-                topK, numValidTokens, firstExpertIdx, numExperts);                                  \
+                topK, numValidTokens, firstExpertIdx, numExperts, numSlots);                        \
         op.Process();                                                                               \
     }
 
@@ -152,7 +153,7 @@ extern void combined_lora_idx_finalize_impl(void *stream, void *dest, void *topk
                                             void *inv, void *out, uint32_t num_pairs,
                                             uint32_t top_k, uint32_t num_valid_tokens,
                                             int64_t first_expert_idx, uint32_t num_experts,
-                                            uint32_t aiv_num, bool dest_is_int32,
+                                            uint32_t num_slots, uint32_t aiv_num, bool dest_is_int32,
                                             bool topk_is_int32)
 {
     const uint32_t units = (num_pairs + CLI_BLOCK - 1) / CLI_BLOCK;
@@ -168,19 +169,19 @@ extern void combined_lora_idx_finalize_impl(void *stream, void *dest, void *topk
     if (dest_is_int32 && topk_is_int32) {
         combined_lora_idx_finalize_i32_i32<<<grid, nullptr, stream>>>(
             dest, topk, lora_indices, adapter_enabled, inv, out, units, upc, num_pairs,
-            top_k, num_valid_tokens, fei, num_experts);
+            top_k, num_valid_tokens, fei, num_experts, num_slots);
     } else if (dest_is_int32 && !topk_is_int32) {
         combined_lora_idx_finalize_i32_i64<<<grid, nullptr, stream>>>(
             dest, topk, lora_indices, adapter_enabled, inv, out, units, upc, num_pairs,
-            top_k, num_valid_tokens, fei, num_experts);
+            top_k, num_valid_tokens, fei, num_experts, num_slots);
     } else if (!dest_is_int32 && topk_is_int32) {
         combined_lora_idx_finalize_i64_i32<<<grid, nullptr, stream>>>(
             dest, topk, lora_indices, adapter_enabled, inv, out, units, upc, num_pairs,
-            top_k, num_valid_tokens, fei, num_experts);
+            top_k, num_valid_tokens, fei, num_experts, num_slots);
     } else {
         combined_lora_idx_finalize_i64_i64<<<grid, nullptr, stream>>>(
             dest, topk, lora_indices, adapter_enabled, inv, out, units, upc, num_pairs,
-            top_k, num_valid_tokens, fei, num_experts);
+            top_k, num_valid_tokens, fei, num_experts, num_slots);
     }
 }
 }  // namespace vllm_ascend

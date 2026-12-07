@@ -12,12 +12,13 @@ LoRA on vLLM-Ascend is supported on Atlas 300I Duo, Atlas A2, and Atlas A3.
 
 LoRA applies to both dense models and mixture-of-experts (MoE) models. The base model stays frozen. Each request selects an adapter by the `name` registered at startup. The current MoE support status is as follows:
 
-| MoE mode | Tensor parallel (AllGather) | Expert parallel (All-to-All) |
+| MoE mode | Tensor parallel (AllGather) | Expert parallel |
 | --- | --- | --- |
 | Non-quantized | Supported | Supported |
 | W8A8 dynamic quantization | Supported | Supported |
+| W4A8 dynamic quantization (per-channel) | Supported | Supported |
 
-Other MoE quantization methods, Fused MC2, and dynamic EPLB are not supported with LoRA.
+Routed-expert adapters require `data_parallel_size=1`. Per-group W4A8, weights with antiquant offsets, Fused MC2, and EPLB are unsupported for routed-expert LoRA.
 
 ## LoRA Parameters
 
@@ -67,6 +68,43 @@ vllm serve /path/to/Qwen3.5-27B \
 ```
 
 To use the fully sharded path, add `--fully-sharded-loras` on the same command.
+
+### DeepSeek-V4 / DeepSeek-V4.1
+
+This path enables language-model LoRA projections (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, `gate_up_proj`, `down_proj`, and shared experts) on DeepSeek-V4 and DeepSeek-V4.1:
+
+- HF text-backbone `.attn.`, `.ffn.`, `.w1.`, `.w2.`, and `.w3.` names map onto `self_attn`, `mlp`, `gate_proj`, `down_proj`, and `up_proj` (and re-root under `language_model.` for DeepSeek-V4 multimodal and DeepSeek-V4.1). Vision and aligner modules stay frozen and are excluded.
+- vLLM validates checkpoint keys during loading. If an accepted key does not match a wrapped module on the worker, Ascend logs a warning with the unmatched name.
+- **MoE adapter formats**:
+    - **2D per-expert keys (default)**: e.g. `model.layers.<L>.mlp.experts.<E>.{gate_proj,up_proj,down_proj}.lora_{A,B}.weight` or HF-spelled `model.layers.<L>.ffn.experts.<E>.{w1,w2,w3}.lora_{A,B}.weight`.
+    - **Shared MoE LoRA factors**: With `--enable-moe-shared-loras`, use the pre-stacked `experts.w1`, `experts.w2`, and `experts.w3` keys expected by vLLM v0.30. These are routed-expert weights. A dense shared expert uses the separate `shared_experts` module.
+    - **3D fused expert keys**: e.g. `model.layers.<L>.mlp.experts.base_layer.lora_{A,B}.weight` and `model.layers.<L>.mlp.experts.lora_{A,B}.weight`. Because DeepSeek-V4 and DeepSeek-V4.1 use 2D routed expert weights, loading a 3D fused MoE adapter requires launching the server with `--enable-mixed-moe-lora-format` and setting `"is_3d_lora_weight": true` in `--lora-modules` (or the dynamic load request).
+- **Graph capture & parallel mode**:
+    - With routed-expert LoRA and EP, Atlas A2 uses AllGather in both eager and graph modes. Atlas A3 uses AllGather for ACL graph capture and All-to-All under `--enforce-eager`.
+    - Because `vllm_ascend/platform.py` defaults `VLLM_USE_BREAKABLE_CUDAGRAPH` to `"0"`, set `VLLM_USE_BREAKABLE_CUDAGRAPH=1` when running LoRA under `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
+    - With Model Runner V2 and LoRA, keep `--prefill-context-parallel-size 1`, including when using DSpark.
+- **Quantization & constraints**:
+    - Use the default linear expert placement and an EP size that divides the number of routed experts. The v0.30 loader assigns an equal, contiguous range of expert IDs to each rank.
+    - W4A8 MoE LoRA requires per-channel weight scales without antiquant offsets or EPLB. `W4A8_MXFP` and fused DeepSeek-V4 `compressor` (`wkv`/`wgate`) projections are outside the current scope: Ascend skips wrapping `compressor.{wkv,wgate}` at startup so non-compressor adapters can start cleanly while rejecting adapters targeting `compressor.wkv` or `compressor.wgate` on load with `NotImplementedError`. On 8-way TP, W4A8 MoE checkpoints require `--enable-expert-parallel` so the grouped-matmul K dimension satisfies the kernel alignment constraint.
+    - Active `wo_a` adapters require a single local output-projection group per rank (`n_local_groups == 1`), no fine-grained output-projection TP, and `--fully-sharded-loras` left off. Under unsupported topologies (`n_local_groups != 1`, fine-grained o_proj TP, or `--fully-sharded-loras`), Ascend skips wrapping `wo_a` at startup so non-`wo_a` adapters can still start and serve while rejecting adapters that contain `wo_a` weights on load with `NotImplementedError`.
+    - Routed-expert MoE LoRA requires `data_parallel_size=1` (TP and TP + EP are supported). Under `data_parallel_size > 1`, Ascend skips wrapping `MoERunner` layers so default-config (`--enable-lora` without explicit `experts` targets) attention and shared-expert adapters can still start and serve; loading an adapter containing routed-expert weights is rejected explicitly with `NotImplementedError` because adapters are loaded and evicted independently per DP rank from local requests, so cross-DP expert routing cannot guarantee adapter residency on receiving expert ranks (explicitly targeting `experts` via `--lora-target-modules` under `DP > 1` fails at startup). Under `DP=1`, layers with no active expert slot skip MoE LoRA delta kernels. To preserve zero-delta numerical equivalence and dispatch/combine dtype consistency between base and adapter requests in a LoRA-enabled engine, shared experts and LoRA-capable quantized MoE stay on the linear-wrapper / floating-point unfused quantization boundary path whenever an adapter is loaded on those layers.
+- **Latency & throughput characteristics**:
+    - Enabling `--enable-lora` can change which base and shared-expert kernels run. An adapter on a wrapped projection may therefore change decode latency even when its weights produce zero delta.
+    - Compare base and adapter latency inside the **same LoRA-enabled engine**, using identical output lengths, batch sizes, and graph settings.
+
+Set `WEIGHTS_DIR` and `ADAPTER_ROOT` to compatible local artifacts before launching:
+
+```bash
+VLLM_USE_BREAKABLE_CUDAGRAPH=1 vllm serve "${WEIGHTS_DIR}" \
+    --served-model-name deepseek-lora \
+    --tensor-parallel-size 8 --enable-expert-parallel \
+    --quantization ascend --enable-lora --max-loras 1 --max-lora-rank 8 \
+    --lora-modules "adapter=${ADAPTER_ROOT}" \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --additional-config '{"enable_fused_mc2":0}'
+```
+
+For eager validation, replace `--compilation-config ...` with `--enforce-eager`. Verify base requests, a zero adapter, and a non-zero adapter with identical prompts and sampling parameters.
 
 ### Request
 

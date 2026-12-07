@@ -9,6 +9,7 @@ import torch_npu
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_pcp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.logger import logger
+from vllm.lora.utils import is_in_target_modules
 from vllm.triton_utils import HAS_TRITON, triton
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionImplBase, AttentionMetadataBuilder
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -1392,7 +1393,7 @@ class AscendDSACPMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         return attn_metadata
 
 
-class AscendDSACPImpl(AttentionImplBase[Any]):
+class AscendDSACPImpl(dsa_v1.DSAProjectionLoRAMixin, AttentionImplBase[Any]):
     """
     NOTE: Please read the comment at the top of the file before trying to
     understand this class
@@ -1474,8 +1475,6 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
         if self.indexer is not None:
             self.indexer_heads: int = self.indexer.n_heads
             self.inderxer_dim: int = self.indexer.head_dim
-            self.inderxer_wq_b = self.indexer.wq_b
-            self.weights_proj = self.indexer.weights_proj
             self.indexer_softmax_scale = self.inderxer_dim**-0.5
 
             # indexer_compressor
@@ -1718,7 +1717,13 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
             AscendAttentionState.DecodeOnly,
             AscendAttentionState.SpecDecoding,
         }
-        full_gather_wo_a_enabled = self.tp_size > 1 and self.enable_dsa_cp_full_o_proj and not is_decode
+        full_gather_wo_a_enabled = (
+            self.tp_size > 1
+            and self.enable_dsa_cp_full_o_proj
+            and not is_decode
+            and not dsa_v1._is_lora_wrapped(self.wo_a)
+            and not dsa_v1._is_lora_wrapped(self.wo_b)
+        )
         local_attn_output = self._forward(
             layer_name,
             hidden_states,
@@ -1757,9 +1762,10 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
         """Project with the active weights; the caller owns their lifetime."""
         num_tokens = o_proj_input.shape[0]
         o_proj_groups = self.n_group if full_gather_wo_a_enabled else self.n_local_groups
+        group_input = o_proj_input.view(num_tokens, o_proj_groups, -1)
         use_a5_quant_o_proj = self.support_fp8_attention and _has_weight_scale(self.wo_a)
         if use_a5_quant_o_proj:
-            o = o_proj_input.view(num_tokens, o_proj_groups, -1)
+            o = group_input
             wo_a_method = getattr(self.wo_a.quant_method, "quant_method", self.wo_a.quant_method)
             if isinstance(wo_a_method, AscendUnquantizedLinearMethod):
                 o = torch.bmm(o.transpose(0, 1), self._get_batched_wo_a_weight(o_proj_groups)).transpose(0, 1)
@@ -1779,10 +1785,9 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
                 )
             o_proj_input = o.reshape(num_tokens, -1)
         else:
-            o_proj_input = o_proj_input.view(num_tokens, o_proj_groups, -1)
             # A5 BF16 uses the same 3D [groups, hidden, rank] layout.
             o_proj_input = torch_npu.npu_transpose_batchmatmul(
-                o_proj_input,
+                group_input,
                 self._get_batched_wo_a_weight(o_proj_groups),
                 bias=None,
                 scale=None,
@@ -1792,6 +1797,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
                 batch_split_factor=1,
             )
             o_proj_input = o_proj_input.reshape(num_tokens, -1)
+        o_proj_input = self._add_wo_a_lora_delta(group_input, o_proj_input)
         projected_output = self._apply_wo_b(o_proj_input, full_gather_wo_a_enabled)
         if output is None:
             return projected_output
@@ -1833,8 +1839,12 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
         swa_req_metadata = swa_metadata.req_metadata
         hidden_states_cache = hidden_states[: common_attn_metadata.num_actual_tokens]
 
-        if (not isinstance(self.wq_b.quant_method, AscendUnquantizedLinearMethod)) and isinstance(
-            self.wq_b.quant_method.quant_method, AscendW8A8DynamicLinearMethod
+        indexer_wq_b = getattr(getattr(self, "indexer", None), "wq_b", None)
+        if (
+            not dsa_v1._is_lora_wrapped(self.wq_b)
+            and not dsa_v1._is_lora_wrapped(indexer_wq_b)
+            and not isinstance(self.wq_b.quant_method, AscendUnquantizedLinearMethod)
+            and isinstance(self.wq_b.quant_method.quant_method, AscendW8A8DynamicLinearMethod)
         ):
             q_a = self.wq_a(hidden_states_local)
             qr_local, qr_pertoken_scale_local = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
@@ -2127,22 +2137,24 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
         indexer_kv_scale_metadata = metadata.indexer_cache
         assert indexer_kv_scale_metadata is not None
 
+        wq_b = self.indexer.wq_b
         if (
-            (not isinstance(self.inderxer_wq_b.quant_method, AscendUnquantizedLinearMethod))
-            and isinstance(self.inderxer_wq_b.quant_method.quant_method, AscendW8A8DynamicLinearMethod)
+            not dsa_v1._is_lora_wrapped(wq_b)
+            and not isinstance(wq_b.quant_method, AscendUnquantizedLinearMethod)
+            and isinstance(wq_b.quant_method.quant_method, AscendW8A8DynamicLinearMethod)
             and qr_pertoken_scale is not None
             and not self.support_fp8_attention
         ):
             q = torch_npu.npu_quant_matmul(
                 qr,
-                self.inderxer_wq_b.weight,
-                self.inderxer_wq_b.weight_scale,
+                wq_b.weight,
+                wq_b.weight_scale,
                 pertoken_scale=qr_pertoken_scale,
-                bias=self.inderxer_wq_b.bias,
+                bias=wq_b.bias,
                 output_dtype=x.dtype,
             )
         else:
-            q = self.inderxer_wq_b(qr)
+            q = wq_b(qr)
         q = q.view(-1, self.indexer_heads, self.indexcom_head_dim)
         torch.ops._C_ascend.inplace_partial_rotary_mul(
             q.unsqueeze(1),
@@ -2152,7 +2164,7 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
             partial_slice=[self.indexcom_head_dim - self.rope_head_dim, self.indexcom_head_dim],
         )
         q = rotate_activation(q, indexer_kv_scale_metadata.hadamard)
-        weights = self.weights_proj(x) * (self.indexer_softmax_scale * self.indexer_heads**-0.5)
+        weights = self.indexer.weights_proj(x) * (self.indexer_softmax_scale * self.indexer_heads**-0.5)
 
         q, q_scale = DeviceOperator.indexer_quantize_query(q)
 
@@ -2559,7 +2571,11 @@ class AscendDSAPCPImpl(dsa_v1.AscendDSAImpl):
         # PCP prepares replicated caches before local attention, leaving no
         # cache-update work for the auxiliary stream to overlap.
         self.multistream_dsv4_dsa_overlap = False
-        self.enable_pcp_o_proj_weight_sharding = enable_pcp_o_proj_weight_sharding()
+        lora_config = getattr(self.vllm_config, "lora_config", None)
+        self.enable_pcp_o_proj_weight_sharding = enable_pcp_o_proj_weight_sharding() and not (
+            lora_config is not None
+            and any(is_in_target_modules(layer.prefix, lora_config.target_modules) for layer in (self.wo_a, self.wo_b))
+        )
         self._pcp_o_proj_weight_switches = None
         self._pcp_o_proj_use_full_weight = False
         if not self.enable_pcp_o_proj_weight_sharding:

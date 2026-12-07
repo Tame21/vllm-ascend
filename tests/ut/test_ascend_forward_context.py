@@ -27,6 +27,7 @@ def _make_vllm_config(
     *,
     enable_expert_parallel: bool = True,
     world_size: int = 8,
+    data_parallel_size: int = 1,
     pipeline_parallel_size: int = 1,
     tensor_parallel_size: int = 1,
     num_experts: int = 128,
@@ -54,6 +55,7 @@ def _make_vllm_config(
     )
     parallel_config = SimpleNamespace(
         enable_expert_parallel=enable_expert_parallel,
+        data_parallel_size=data_parallel_size,
         world_size_across_dp=world_size,
         pipeline_parallel_size=pipeline_parallel_size,
         tensor_parallel_size=tensor_parallel_size,
@@ -91,6 +93,7 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(afc, "is_moe_model", lambda _: is_moe)
     monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: capacity)
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    monkeypatch.setattr(afc, "get_ascend_device_type", lambda: device_type)
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=ep_world_size))
     monkeypatch.setattr(
         afc,
@@ -554,3 +557,67 @@ def test_set_ascend_forward_context_pins_current_vllm_config(monkeypatch, model_
             assert forward_context.moe_comm_method is (expected if model_owned else legacy_method)
 
     assert seen["inside"] is False
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "expected"),
+    [
+        ("NONE", True),
+        ("PIECEWISE", False),
+        ("FULL", False),
+        ("FULL_DECODE_ONLY", False),
+    ],
+)
+def test_lora_ep_keeps_alltoall_only_when_cudagraph_is_off(cudagraph_mode, expected):
+    from vllm.config.compilation import CUDAGraphMode
+
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=getattr(CUDAGraphMode, cudagraph_mode))
+    )
+
+    assert afc._lora_ep_keeps_alltoall(vllm_config) is expected
+
+
+def test_lora_ep_keeps_alltoall_defaults_to_alltoall_without_compilation_config():
+    assert afc._lora_ep_keeps_alltoall(SimpleNamespace()) is True
+
+
+@pytest.mark.parametrize(
+    ("device", "cudagraph_mode", "expected"),
+    [
+        (AscendDeviceType.A2, "NONE", MoECommType.ALLGATHER),
+        (AscendDeviceType.A3, "NONE", MoECommType.ALLTOALL),
+        (AscendDeviceType.A3, "PIECEWISE", MoECommType.ALLGATHER),
+    ],
+)
+def test_select_moe_comm_method_lora_with_expert_parallel_follows_cudagraph(
+    monkeypatch, device, cudagraph_mode, expected
+):
+    from vllm.config.compilation import CUDAGraphMode
+
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=device,
+        ep_world_size=8,
+    )
+    vllm_config = _make_vllm_config(enable_expert_parallel=True)
+    vllm_config.lora_config = SimpleNamespace(max_loras=1)
+    vllm_config.compilation_config.cudagraph_mode = getattr(CUDAGraphMode, cudagraph_mode)
+
+    assert afc.select_moe_comm_method(16, vllm_config) == expected
+
+
+def test_select_moe_comm_method_lora_with_expert_parallel_skips_override_on_dp_gt1(monkeypatch):
+    from vllm.config.compilation import CUDAGraphMode
+
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A3,
+        capacity=128,
+        ep_world_size=8,
+    )
+    vllm_config = _make_vllm_config(enable_expert_parallel=True, data_parallel_size=2)
+    vllm_config.lora_config = SimpleNamespace(max_loras=1)
+    vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+
+    assert afc.select_moe_comm_method(16, vllm_config) == MoECommType.MC2

@@ -78,7 +78,7 @@ def test_passthrough_when_lmhead_tp_disabled():
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
-        patch.object(NPUModelRunner.__bases__[0], "sample") as super_sample,
+        patch.object(GPUModelRunner, "sample") as super_sample,
     ):
         super_sample.return_value = "upstream-result"
         result = runner.sample(hidden_states, input_batch, grammar_output)

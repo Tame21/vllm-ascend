@@ -51,7 +51,7 @@ def _simulate_dispatch(topk_ids, first_expert, last_expert):
 
 @pytest.fixture
 def ep_rank_patch(monkeypatch):
-    """Patch the lazy get_ep_group import target used by the recovery."""
+    """Provide the EP rank for contexts created without an explicit rank."""
 
     def _patch(rank_in_group):
         class _FakeGroup:
@@ -60,9 +60,7 @@ def ep_rank_patch(monkeypatch):
         fake = _FakeGroup()
         fake.rank_in_group = rank_in_group
 
-        import vllm.distributed.parallel_state as ps
-
-        monkeypatch.setattr(ps, "get_ep_group", lambda: fake)
+        monkeypatch.setattr("vllm_ascend.lora.fused_moe.get_ep_group", lambda: fake)
 
     return _patch
 
@@ -260,7 +258,7 @@ def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep, seed, ep_ra
     ctx.adapter_enabled = adapter_enabled
     ctx.num_experts = experts_per_rank if use_ep else num_experts
     # the merged builder reads the stacks for num_experts
-    ctx.w13_lora_a_stacked = (torch.empty(2, ctx.num_experts, 4, 8),)
+    ctx.w13_lora_b_stacked = (torch.empty(2, ctx.num_experts, 4, 8),)
 
     flat = topk_ids.reshape(-1)
     act = (flat >= first) & (flat < last) if use_ep else torch.ones_like(flat, dtype=torch.bool)
@@ -272,3 +270,18 @@ def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep, seed, ep_ra
     legacy = _legacy_chain(ctx, dest, topk_ids)
     diff = (merged != legacy).nonzero()[:5] if hasattr((merged != legacy), "nonzero") else ""
     assert torch.equal(merged, legacy), f"mismatch (first diffs at {diff})"
+
+
+def test_gathered_slots_take_precedence_for_shared_factors():
+    from vllm_ascend.lora.fused_moe import _build_combined_lora_idx_allgather
+
+    ctx = _make_context(top_k=1, use_ep=False, local_num_experts=3, token_lora_indices=torch.tensor([0, 0]))
+    ctx.enable_moe_shared_loras = True
+    ctx.gathered_lora_indices = torch.tensor([1, 0, -1, 4])
+    ctx.split_lora_indices = torch.tensor([0, 0])
+    ctx.w13_lora_a_stacked = (torch.empty(2, 1, 4, 8),)
+    ctx.w13_lora_b_stacked = (torch.empty(2, 3, 8, 4),)
+    ctx.adapter_enabled = torch.ones(3, dtype=torch.int32)
+    topk = torch.tensor([[2], [1], [0], [1]])
+    dest = torch.tensor([2, 0, 3, 1])
+    assert _build_combined_lora_idx_allgather(ctx, dest, topk).tolist() == [1, -1, 5, -1]

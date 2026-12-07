@@ -96,6 +96,7 @@ from vllm_ascend.utils import (
     should_skip_allreduce_across_dp_group,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+from vllm_ascend.worker.lora_model_runner_mixin import AscendLoRAModelRunnerMixin
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -122,7 +123,7 @@ from vllm_ascend.worker.v2.utils import (
 )
 
 
-class NPUModelRunner(GPUModelRunner):
+class NPUModelRunner(AscendLoRAModelRunnerMixin, GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
     # vLLM #51718 overlays hybrid Attention/Mamba groups in one standardized

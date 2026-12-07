@@ -29,7 +29,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import CircularBufferSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.dsa_v1 import build_dspark_swa_indices, dsv4_dsa_overlap_stream
+from vllm_ascend.attention.dsa_v1 import _is_lora_wrapped, build_dspark_swa_indices, dsv4_dsa_overlap_stream
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -61,6 +61,14 @@ def dsa_v41_forward(
     """Execute V4.1 attention behind an explicit graph side-effect boundary."""
     forward_context = get_forward_context()
     attn = forward_context.no_compile_layers[layer_name]
+    # LoRA activation swaps the linear modules in the model tree after the V1
+    # projection impl was built. ``dsa_forward`` re-binds its cached references
+    # on every call, but V4.1 runs through this boundary instead, so without the
+    # same refresh the O projection keeps reading the base layer and the
+    # adapter is dropped silently (``__getattr__`` still answers ``weight``).
+    sync_projection_layers = getattr(attn.dsa_attn.dsa_attn.impl, "sync_projection_layers", None)
+    if sync_projection_layers is not None:
+        sync_projection_layers(attn)
     attn.v41_impl.forward(attn, None, hidden_states, output)
 
 
@@ -344,6 +352,25 @@ class AscendDSAV41Impl:
         if self.role.is_kv_source:
             self._write_compressed_source(attn, hidden_states, positions, cos, sin, metadata)
 
+    @staticmethod
+    def _prolog_uses_lora(attn) -> bool:
+        """Check the live projections before selecting the multi-stream path."""
+        indexer = getattr(attn, "indexer", None)
+        return any(
+            _is_lora_wrapped(layer)
+            for layer in (
+                getattr(attn, "wq_a", None),
+                getattr(attn, "wq_b", None),
+                getattr(attn, "wkv", None),
+                getattr(indexer, "wq_b", None),
+                getattr(indexer, "weights_proj", None),
+            )
+        )
+
+    def _overlap_enabled(self, attn) -> bool:
+        """Multi-stream overlap reads ``weight`` directly, so adapters disable it."""
+        return self.multistream_dsv4_dsa_overlap and not self._prolog_uses_lora(attn)
+
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, hidden_states, metadata, metadata)
 
@@ -355,7 +382,7 @@ class AscendDSAV41Impl:
             return None, None, None
         cos, sin = query_metadata.rope(attn.rotary_emb.layername, query_hidden.shape[0])
         kv_cos, kv_sin = cache_metadata.rope(attn.rotary_emb.layername, cache_hidden.shape[0])
-        if self.multistream_dsv4_dsa_overlap and cache_hidden.shape[0]:
+        if self._overlap_enabled(attn) and cache_hidden.shape[0]:
             q, qr = self.multistream_preprocess(
                 attn,
                 query_hidden,
@@ -395,10 +422,14 @@ class AscendDSAV41Impl:
         if not self.role.has_long_context or not self.role.is_index_source:
             return None
         indexer = attn.indexer
+        query = indexer.project_query(qr)
+        if _is_lora_wrapped(getattr(indexer, "wq_b", None)) or _is_lora_wrapped(getattr(indexer, "weights_proj", None)):
+            weights = indexer.project_weights(hidden_states)
+            indexer.apply_query_rope(query, cos, sin)
+            return DeepseekV41PreparedIndexer(query=query, weights=weights)
+
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
-
-        query = indexer.project_query(qr)
         weights_start = main_stream.record_event()
         with npu_stream_switch(aux_stream, enabled=True):
             aux_stream.wait_event(weights_start)

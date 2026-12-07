@@ -89,6 +89,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 )
 from vllm_ascend.models.deepseek_v4.compressor import Compressor
 from vllm_ascend.models.deepseek_v4.indexer import DeepseekV4Indexer
+from vllm_ascend.models.deepseek_v4.lora_weights import deepseek_lora_mapper
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
@@ -657,6 +658,7 @@ class DeepseekV4Attention(nn.Module):
             # prefix=f'{prefix}.attn',
             prefix=f"{prefix}",
             need_gather_q_kv=need_gather_q_kv,
+            projection_owner=self if getattr(vllm_config, "lora_config", None) is not None else None,
         )
 
     def forward(
@@ -1075,12 +1077,18 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     )
     model_cls = DeepseekV4Model
 
+    @classmethod
+    def build_lora_weights_mapper(cls) -> WeightsMapper:
+        """Keep the checkpoint aliases when mapping adapter module names."""
+        return deepseek_lora_mapper(cls.hf_to_vllm_mapper)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        self.hf_to_vllm_mapper = self.build_lora_weights_mapper()
 
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         if get_pp_group().is_last_rank:

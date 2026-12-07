@@ -803,12 +803,13 @@ def _make_dsa_cp_metadata(sas_metadata: torch.Tensor) -> AscendDSACPMetadata:
 
 def test_dsa_cp_indexer_waits_before_qli_consumer(monkeypatch):
     impl = AscendDSACPImpl.__new__(AscendDSACPImpl)
-    impl.inderxer_wq_b = MagicMock(return_value=torch.ones((1, 2)))
-    impl.inderxer_wq_b.quant_method = MagicMock()
+    impl.indexer = SimpleNamespace(
+        wq_b=MagicMock(return_value=torch.ones((1, 2))),
+        weights_proj=MagicMock(return_value=torch.ones((1, 1))),
+    )
     impl.indexer_heads = 1
     impl.indexcom_head_dim = 2
     impl.rope_head_dim = 1
-    impl.weights_proj = MagicMock(return_value=torch.ones((1, 1)))
     impl.indexer_softmax_scale = 1.0
     impl.index_topk = 1
     qli_metadata = torch.zeros(1024, dtype=torch.int32)

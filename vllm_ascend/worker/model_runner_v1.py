@@ -235,6 +235,7 @@ from vllm_ascend.worker.device_metadata import (
     DeviceMetadataTaskProvider,
 )
 from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
+from vllm_ascend.worker.lora_model_runner_mixin import AscendLoRAModelRunnerMixin
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 from vllm_ascend.worker.utils import (
     AscendKVBlockZeroer,
@@ -361,7 +362,7 @@ class ExecuteModelState(NamedTuple):
     batch_desc: BatchDescriptor
 
 
-class NPUModelRunner(GPUModelRunner):
+class NPUModelRunner(AscendLoRAModelRunnerMixin, GPUModelRunner):
     # vLLM #51718 describes compatible KV cache groups as views over one
     # standardized backing allocation. The default runner preserves that
     # contract for its layer/block-compact Attention+Mamba path.

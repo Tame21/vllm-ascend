@@ -40,6 +40,7 @@ namespace vllm_ascend {
         uint32_t num_valid_tokens,
         int64_t first_expert_idx,
         uint32_t num_experts,
+        uint32_t num_slots,
         uint32_t aiv_num,
         bool dest_is_int32,
         bool topk_is_int32);

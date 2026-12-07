@@ -296,6 +296,22 @@ def get_mc2_mask():
     return _reserved_mc2_mask
 
 
+def _lora_ep_keeps_alltoall(vllm_config: VllmConfig) -> bool:
+    """Whether LoRA + expert parallel has to stay on the ALLTOALL dispatcher.
+
+    ALLTOALL derives its per-expert split sizes through a device-to-host copy,
+    which ACL graph capture rejects, so it is only usable when graphs are off.
+    Callers that want ALLTOALL with graphs off run with ``--enforce-eager``,
+    which clears ``cudagraph_mode`` and lands here as ``True``.
+    """
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    if compilation_config is None:
+        return True
+    from vllm.config.compilation import CUDAGraphMode
+
+    return compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+
+
 def _select_capacity_and_expert_density_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
@@ -398,22 +414,12 @@ def select_moe_comm_method(
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
-        if get_ascend_device_type() == AscendDeviceType.A2:
-            # On A2 the only MC2 alternative in the menu is AllGather, and
-            # the AllGather dispatcher already keeps routed activations in
-            # BF16/FP16 for LoRA batches (quant policy) with routing
-            # metadata (expanded_row_idx + topk_ids) that
-            # _recover_moe_lora_routing_allgather maps to local experts.
-            # AlltoAll dispatch/combine, by contrast, adds two latency-bound
-            # collectives per MoE layer that dominate small-batch decode.
+    elif lora_config is not None and getattr(vllm_config.parallel_config, "data_parallel_size", 1) == 1:
+        # AllToAll reads its split sizes on the host, which ACL graph capture
+        # cannot record. A2 also prefers AllGather for small eager batches.
+        if get_ascend_device_type() == AscendDeviceType.A2 or not _lora_ep_keeps_alltoall(vllm_config):
             moe_comm_type = MoECommType.ALLGATHER
         else:
-            # A3/A5 keep AlltoAll: their selectors would otherwise pick
-            # MC2/FusedMC2, and Ascend MoE LoRA cannot patch FusedMC2
-            # (dispatch_ffn_combine/mega_moe is a single fused C++ op).
-            # This covers both normal model forward and _dummy_run during
-            # profile_run.
             moe_comm_type = MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER

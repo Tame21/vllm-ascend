@@ -1053,7 +1053,7 @@ at::Tensor build_combined_lora_idx(at::Tensor dest, at::Tensor topk_ids,
     vllm_ascend::combined_lora_idx_finalize_impl(
         stream, destc.data_ptr(), topkc.data_ptr(), lorac.data_ptr(), aec.data_ptr(),
         inv.data_ptr(), out.data_ptr(), num_pairs, static_cast<uint32_t>(top_k), num_valid,
-        first_expert_idx, static_cast<uint32_t>(num_experts), CliAivNum(),
+        first_expert_idx, static_cast<uint32_t>(num_experts), static_cast<uint32_t>(aec.numel()), CliAivNum(),
         destc.scalar_type() == at::kInt, topkc.scalar_type() == at::kInt);
     return out;
 }

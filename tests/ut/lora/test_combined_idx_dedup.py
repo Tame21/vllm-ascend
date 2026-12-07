@@ -10,7 +10,6 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch_npu  # noqa: F401
-import vllm_ascend.vllm_ascend_C  # noqa: F401  (loads torch.ops._C_ascend)
 
 import vllm_ascend.lora.punica_npu as punica_mod
 from vllm_ascend.lora.fused_moe import (
@@ -111,6 +110,13 @@ def test_reset_clears_combined_field():
     assert not hasattr(ctx, "split_lora_indices")
 
 
+@pytest.fixture
+def native_lora_ops():
+    if not torch.npu.is_available():
+        pytest.skip("Requires an Ascend NPU and the compiled LoRA kernels")
+    import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+
 @pytest.mark.parametrize(
     "tokens,pad_lora,disable_slot,all_inactive",
     [
@@ -122,7 +128,7 @@ def test_reset_clears_combined_field():
         (2048, False, -1, False),
     ],
 )
-def test_combined_idx_kernel_matches_torch_chain(tokens, pad_lora, disable_slot, all_inactive):
+def test_combined_idx_kernel_matches_torch_chain(tokens, pad_lora, disable_slot, all_inactive, native_lora_ops):
     """The in-tree kernel path must be bitwise-identical to the reference
     torch chain (_build_combined_lora_idx_allgather_torch) across mixed
     adapters, inactive/other-rank rows, disabled adapters, the padded tail
@@ -147,6 +153,8 @@ def test_combined_idx_kernel_matches_torch_chain(tokens, pad_lora, disable_slot,
 
     lora_len = tokens - 3 if pad_lora else tokens + 128
     lora = torch.randint(-1, max_loras, (lora_len,), device=DEV, dtype=torch.long)
+    # Exercise bounds in both the native builder and torch reference.
+    lora[::3] = max_loras + 9
     adapter_enabled = torch.ones(max_loras + 1, device=DEV, dtype=torch.int32)
     if disable_slot >= 0:
         adapter_enabled[disable_slot] = 0
@@ -159,7 +167,7 @@ def test_combined_idx_kernel_matches_torch_chain(tokens, pad_lora, disable_slot,
             use_ep=False,
             local_num_experts=num_local,
             adapter_enabled=adapter_enabled,
-            w13_lora_a_stacked=[torch.empty(max_loras, num_local)],
+            w13_lora_b_stacked=[torch.empty(max_loras, num_local)],
         )
 
     ref = _build_combined_lora_idx_allgather_torch(make_ctx(), dest, topk)
@@ -171,7 +179,7 @@ def test_combined_idx_kernel_matches_torch_chain(tokens, pad_lora, disable_slot,
 
 
 @pytest.mark.parametrize("rows", [8, 64])
-def test_numeric_pair_matches_reference(rows):
+def test_numeric_pair_matches_reference(rows, native_lora_ops):
     """End-to-end w13+w2 through the shared index on NPU vs einsum."""
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
